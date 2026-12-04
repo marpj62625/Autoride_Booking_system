@@ -40451,6 +40451,18 @@ input:checked + .ctrl-slider:before {
 
 
 
+            const rawNote = (b.dispatch_note && String(b.dispatch_note).trim()) ? String(b.dispatch_note).trim() : 'N/A';
+
+            const escNote = rawNote.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+            const noteHtml = rawNote.toUpperCase() !== 'N/A'
+
+                ? `<span style="color:#ff6b00;font-weight:900;">Note: ${escNote}</span>`
+
+                : `Note: ${escNote}`;
+
+
+
             tip.innerHTML = `
 
                 <div style="background:#ffffe1;color:#000000;padding:12px 14px;border:1.5px solid #222222;box-shadow:3px 3px 10px rgba(0,0,0,0.35);font-family:Arial, Helvetica, sans-serif;font-size:0.75rem;line-height:1.45;min-width:240px;max-width:320px;">
@@ -40465,7 +40477,7 @@ input:checked + .ctrl-slider:before {
 
                         Dispatch Branch: ${dispatchBranch}<br>
 
-                        Note: ${String((b.dispatch_note && String(b.dispatch_note).trim()) ? b.dispatch_note : 'N/A').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}
+                        ${noteHtml}
 
                     </div>
 
