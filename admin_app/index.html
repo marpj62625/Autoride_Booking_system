@@ -40455,11 +40455,7 @@ input:checked + .ctrl-slider:before {
 
             const escNote = rawNote.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-            const noteHtml = rawNote.toUpperCase() !== 'N/A'
-
-                ? `<span style="color:#ff6b00;font-weight:900;">Note: ${escNote}</span>`
-
-                : `Note: ${escNote}`;
+            const noteHtml = `<span style="color:#ff6b00;font-weight:900;">*Note: ${escNote}</span>`;
 
 
 
