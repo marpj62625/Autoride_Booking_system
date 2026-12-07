@@ -57,6 +57,14 @@ def commit_db():
     if not conn.autocommit:
         conn.commit()
 
+def rollback_db():
+    conn = g.get('db_conn', None)
+    if conn is not None and not conn.closed and not conn.autocommit:
+        try:
+            conn.rollback()
+        except Exception as e:
+            logger.warning("Error rolling back database connection: %s", e)
+
 @contextmanager
 def transaction_scope():
     """Context manager for multi-statement atomic transactions in psycopg 3."""

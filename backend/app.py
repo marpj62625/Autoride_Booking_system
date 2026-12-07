@@ -111,7 +111,7 @@ import requests
 
 from supabase import create_client, Client as SupabaseClient
 
-from database import get_connection, release_connection, get_db, get_cursor, commit_db, init_db_helpers
+from database import get_connection, release_connection, get_db, get_cursor, commit_db, rollback_db, init_db_helpers
 
 from psycopg.rows import dict_row
 
