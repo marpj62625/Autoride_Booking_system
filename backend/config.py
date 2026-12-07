@@ -27,7 +27,12 @@ GOOGLE_CLIENT_ID = os.getenv('GOOGLE_CLIENT_ID', "857792394948-9m57q54s4638muf0a
 GOOGLE_CLIENT_SECRET = os.getenv('GOOGLE_CLIENT_SECRET', "")
 
 
-# Supabase API Configuration (for Storage)
+# Supabase API Configuration (for Storage) & Local VPS Storage Configuration
+USE_LOCAL_STORAGE = os.getenv('USE_LOCAL_STORAGE', 'true').lower() in ('true', '1', 'yes')
+_default_storage_dir = '/opt/autoride/storage' if os.name != 'nt' else str(Path(__file__).resolve().parent / 'storage')
+LOCAL_STORAGE_DIR = os.getenv('LOCAL_STORAGE_DIR', _default_storage_dir)
+PUBLIC_API_URL = os.getenv('PUBLIC_API_URL', 'https://api.arcph.net').rstrip('/')
+
 SUPABASE_URL = os.getenv('SUPABASE_URL', 'https://fydfsgjrlowrrtlmefwq.supabase.co')
 SUPABASE_KEY = os.getenv('SUPABASE_KEY', 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ5ZGZzZ2pybG93cnJ0bG1lZndxIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzUwMjkwNTcsImV4cCI6MjA5MDYwNTA1N30.m94HHMC7852zw9xfkkOYTPY1IzoH_kNPLYpTe0myGB4')
 SUPABASE_SERVICE_KEY = os.getenv('SUPABASE_SERVICE_KEY', 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImZ5ZGZzZ2pybG93cnJ0bG1lZndxIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc3NTAyOTA1NywiZXhwIjoyMDkwNjA1MDU3fQ.mMZth_DpbilzCsDJhriyP6ZKb8pM5PSyhgLfgGA-5Ww')

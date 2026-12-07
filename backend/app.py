@@ -101,7 +101,7 @@ def reject_non_image(file_storage, field_name='file', max_mb=15, allow_pdf=False
     return None
 
 
-from config import DEBUG, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, APP_BASE_URL, SUPABASE_URL, SUPABASE_KEY
+from config import DEBUG, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, APP_BASE_URL, SUPABASE_URL, SUPABASE_KEY, USE_LOCAL_STORAGE, LOCAL_STORAGE_DIR, PUBLIC_API_URL
 
 from google.oauth2 import id_token
 
@@ -211,9 +211,96 @@ def test_connection():
 
 
 
-# Initialize Supabase Client for Storage
+# Initialize Storage Client (Self-Hosted Hostinger VPS Disk or Supabase Fallback)
+class _LocalBucketAdapter:
+    def __init__(self, base_dir: str, public_api_url: str, bucket: str):
+        self.base_dir = base_dir
+        self.public_api_url = public_api_url.rstrip('/')
+        self.bucket = re.sub(r'[^a-zA-Z0-9._-]', '', bucket or 'uploads') or 'uploads'
 
-supabase: SupabaseClient = create_client(SUPABASE_URL, SUPABASE_KEY)
+    def _safe_dest(self, rel_path: str) -> tuple[str, str]:
+        clean_rel = str(rel_path or '').lstrip('/\\').replace('\\', '/')
+        parts = [p for p in clean_rel.split('/') if p and p not in ('.', '..')]
+        if not parts:
+            raise ValueError("Invalid storage file path")
+        safe_rel = '/'.join(parts)
+        bucket_root = os.path.abspath(os.path.join(self.base_dir, self.bucket))
+        dest_path = os.path.abspath(os.path.join(bucket_root, *parts))
+        if not dest_path.startswith(bucket_root + os.sep):
+            raise ValueError("Path traversal blocked")
+        return dest_path, safe_rel
+
+    def upload(self, path=None, file=None, file_options=None, **kwargs):
+        dest_path, safe_rel = self._safe_dest(path)
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        if hasattr(file, 'read'):
+            data = file.read()
+        elif isinstance(file, (bytes, bytearray)):
+            data = bytes(file)
+        elif isinstance(file, str) and os.path.isfile(file):
+            with open(file, 'rb') as fp:
+                data = fp.read()
+        else:
+            data = bytes(file or b'')
+        with open(dest_path, 'wb') as out_f:
+            out_f.write(data)
+        return {"Key": f"{self.bucket}/{safe_rel}", "path": safe_rel}
+
+    def update(self, path=None, file=None, file_options=None, **kwargs):
+        return self.upload(path=path, file=file, file_options=file_options, **kwargs)
+
+    def get_public_url(self, path: str) -> str:
+        _, safe_rel = self._safe_dest(path)
+        from urllib.parse import quote
+        encoded_rel = '/'.join(quote(seg) for seg in safe_rel.split('/'))
+        return f"{self.public_api_url}/storage/v1/object/public/{self.bucket}/{encoded_rel}"
+
+
+class _LocalStorageNamespace:
+    def __init__(self, base_dir: str, public_api_url: str):
+        self.base_dir = base_dir
+        self.public_api_url = public_api_url
+
+    def from_(self, bucket: str) -> _LocalBucketAdapter:
+        return _LocalBucketAdapter(self.base_dir, self.public_api_url, bucket)
+
+
+class LocalStorageClient:
+    def __init__(self, base_dir: str, public_api_url: str):
+        self.storage = _LocalStorageNamespace(base_dir, public_api_url)
+
+
+if USE_LOCAL_STORAGE:
+    os.makedirs(LOCAL_STORAGE_DIR, exist_ok=True)
+    supabase = LocalStorageClient(LOCAL_STORAGE_DIR, PUBLIC_API_URL)
+else:
+    supabase: SupabaseClient = create_client(SUPABASE_URL, SUPABASE_KEY)
+
+
+@app.route('/storage/v1/object/public/<bucket>/<path:filepath>', methods=['GET'])
+def serve_local_storage_file(bucket, filepath):
+    from flask import send_from_directory, abort
+    safe_bucket = re.sub(r'[^a-zA-Z0-9._-]', '', bucket or '')
+    if not safe_bucket:
+        abort(404)
+    bucket_dir = os.path.abspath(os.path.join(LOCAL_STORAGE_DIR, safe_bucket))
+    if not os.path.isdir(bucket_dir):
+        abort(404)
+    resp = send_from_directory(bucket_dir, filepath)
+    resp.headers['Cache-Control'] = 'public, max-age=604800'
+    return resp
+
+
+def sanitize_db_error(err) -> str:
+    msg = str(err or '')
+    low = msg.lower()
+    if any(k in low for k in (
+        'connection to server', 'connection failed', 'tenant/user',
+        'pooler.supabase.com', 'fatal:', 'operationalerror',
+        'echeckouttimeout', 'hostaddr', 'password authentication failed'
+    )):
+        return "Database service is temporarily unavailable. Please try again in a moment."
+    return msg
 
 
 
@@ -3500,8 +3587,8 @@ def login():
             return jsonify({"error": "Invalid credentials"}), 401
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -4779,8 +4866,8 @@ def get_user_points():
         return jsonify({"points": user['loyalty_points'] if user else 0}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -5092,8 +5179,8 @@ def google_auth():
         return jsonify({"error": "Invalid Google token"}), 401
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
 
 
@@ -5337,40 +5424,45 @@ def upload_refund_proof():
         file_bytes = file.read()
         url = None  # Will only be set if Supabase upload succeeds
 
-        # Upload to Supabase Storage for persistent public access
+        # Upload to persistent storage (Local VPS Storage or Supabase fallback)
         try:
-            import urllib.request as _urlreq
-            import urllib.error as _urlerr
-            import json as _json
-            from config import SUPABASE_URL, SUPABASE_SERVICE_KEY
-            _auth_headers = {
-                'Authorization': f'Bearer {SUPABASE_SERVICE_KEY}',
-                'apikey': SUPABASE_SERVICE_KEY
-            }
-            # Ensure bucket exists (public)
-            _bucket_data = _json.dumps({'id': 'refund-proofs', 'name': 'refund-proofs', 'public': True}).encode()
-            _bucket_req = _urlreq.Request(
-                f"{SUPABASE_URL}/storage/v1/bucket",
-                data=_bucket_data,
-                headers={**_auth_headers, 'Content-Type': 'application/json'},
-                method='POST'
-            )
-            try: _urlreq.urlopen(_bucket_req, timeout=5)
-            except Exception: pass
-            # Upload file
-            supa_path = f"refund-proofs/{filename}"
-            _upload_req = _urlreq.Request(
-                f"{SUPABASE_URL}/storage/v1/object/{supa_path}",
-                data=file_bytes,
-                headers={**_auth_headers, 'Content-Type': file.content_type or 'image/jpeg', 'x-upsert': 'true'},
-                method='POST'
-            )
-            with _urlreq.urlopen(_upload_req, timeout=15) as _resp:
-                if _resp.status in (200, 201):
-                    url = f"{SUPABASE_URL}/storage/v1/object/public/refund-proofs/{filename}"
+            if USE_LOCAL_STORAGE:
+                supabase.storage.from_('refund-proofs').upload(
+                    path=filename,
+                    file=file_bytes,
+                    file_options={"content-type": file.content_type or "image/jpeg", "upsert": "true"}
+                )
+                url = supabase.storage.from_('refund-proofs').get_public_url(filename)
+            else:
+                import urllib.request as _urlreq
+                import json as _json
+                from config import SUPABASE_URL, SUPABASE_SERVICE_KEY
+                _auth_headers = {
+                    'Authorization': f'Bearer {SUPABASE_SERVICE_KEY}',
+                    'apikey': SUPABASE_SERVICE_KEY
+                }
+                _bucket_data = _json.dumps({'id': 'refund-proofs', 'name': 'refund-proofs', 'public': True}).encode()
+                _bucket_req = _urlreq.Request(
+                    f"{SUPABASE_URL}/storage/v1/bucket",
+                    data=_bucket_data,
+                    headers={**_auth_headers, 'Content-Type': 'application/json'},
+                    method='POST'
+                )
+                try: _urlreq.urlopen(_bucket_req, timeout=5)
+                except Exception: pass
+                supa_path = f"refund-proofs/{filename}"
+                _upload_req = _urlreq.Request(
+                    f"{SUPABASE_URL}/storage/v1/object/{supa_path}",
+                    data=file_bytes,
+                    headers={**_auth_headers, 'Content-Type': file.content_type or 'image/jpeg', 'x-upsert': 'true'},
+                    method='POST'
+                )
+                with _urlreq.urlopen(_upload_req, timeout=15) as _resp:
+                    if _resp.status in (200, 201):
+                        url = f"{SUPABASE_URL}/storage/v1/object/public/refund-proofs/{filename}"
         except Exception as _supa_err:
-            print(f"Supabase upload failed: {_supa_err}")
-            return jsonify({"error": "Failed to upload proof image. Please check your internet connection and try again."}), 500
+            print(f"Storage upload failed: {_supa_err}")
+            return jsonify({"error": "Failed to upload proof image. Please try again."}), 500
 
         if not url:
             return jsonify({"error": "Failed to upload proof image to storage. Please try again."}), 500
@@ -5427,8 +5519,8 @@ def upload_refund_proof():
         return jsonify({"message": "Refund proof uploaded and booking updated to Refunded.", "url": url}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -6118,8 +6210,8 @@ def get_vehicle(vehicle_id):
             return jsonify({"error": "Vehicle not found"}), 404
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -6287,8 +6379,8 @@ def update_image_order(vehicle_id):
         return jsonify({"message": "Order updated"}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -6311,8 +6403,8 @@ def run_migration():
         return jsonify({"message": "Migration successful"}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -6765,8 +6857,8 @@ def book():
         return jsonify({"message": "Booking created", "booking_id": booking_id}), 201
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -6985,8 +7077,8 @@ def legacy_payment():
         return jsonify({"message": "Payment successful"}), 201
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -7071,8 +7163,8 @@ def user_bookings():
         return jsonify(bookings_list), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -7116,8 +7208,8 @@ def profile():
             return jsonify({"error": "User not found"}), 404
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -7287,8 +7379,8 @@ def update_profile():
         }), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -7353,8 +7445,8 @@ def toggle_favorite():
         return jsonify({"message": message, "is_favorite": is_fav}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -7402,8 +7494,8 @@ def get_favorites():
         return jsonify(result), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -7612,8 +7704,8 @@ def get_reviews(vehicle_id):
         return jsonify(result), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -7669,8 +7761,8 @@ def save_payment():
         return jsonify({"message": "Payment method saved"}), 201
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -7710,8 +7802,8 @@ def get_saved_payments():
         return jsonify(result), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -8031,8 +8123,8 @@ def request_split_bill():
         return jsonify({"message": "Split bill request sent successfully."}), 201
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -8089,8 +8181,8 @@ def get_split_bills():
         return jsonify(splits), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -8167,8 +8259,8 @@ def pay_split_bill():
         return jsonify({"message": "Split bill paid successfully."}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -8315,8 +8407,8 @@ def get_all_bookings():
         return jsonify(bookings), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -8799,8 +8891,8 @@ def assign_booking_driver(booking_id):
         return jsonify({"message": "Driver successfully assigned.", "booking_id": booking_id}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -8910,8 +9002,8 @@ def approve_booking(booking_id):
         return jsonify({"message": "Booking approved", "booking_id": booking_id}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -9146,8 +9238,8 @@ def get_related_customer_bookings(booking_id=None):
         })
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -9987,8 +10079,8 @@ def get_inspections(booking_id):
         return jsonify([dict(i) for i in inspections]), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -10162,8 +10254,8 @@ def user_cancel_booking():
         }), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -10214,8 +10306,8 @@ def reject_booking(booking_id):
         return jsonify({"message": "Booking rejected", "booking_id": booking_id}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -10507,8 +10599,8 @@ def admin_cancel_booking(booking_id):
         return jsonify({"message": f"Booking #{booking_id} cancelled. Payment status: {new_payment_status}", "notif_debug": notif_error or "ok", "user_id_used": booking['user_id']}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -10697,8 +10789,8 @@ def complete_booking(booking_id):
         return jsonify({"message": "Vehicle marked as Returned", "booking_id": booking_id}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -10750,8 +10842,8 @@ def handle_driver_wage():
             
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -10792,8 +10884,8 @@ def get_all_drivers():
         return jsonify(drivers), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -10865,8 +10957,8 @@ def approve_driver(driver_id):
         return jsonify({"message": "Driver approved", "driver_id": driver_id}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -10933,8 +11025,8 @@ def reject_driver(driver_id):
         return jsonify({"message": "Driver rejected", "driver_id": driver_id}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -11047,8 +11139,8 @@ def apply_driver():
         return jsonify({"message": "Application submitted"}), 201
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -11090,8 +11182,8 @@ def driver_status():
         return jsonify(dict(row)), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -11161,8 +11253,8 @@ def get_driver_bookings():
         return jsonify([dict(r) for r in rows]), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -11232,8 +11324,8 @@ def update_driver_booking_status(booking_id):
         return jsonify({"message": "Booking status updated"}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -12119,8 +12211,8 @@ def download_receipt(booking_id):
         
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -12215,8 +12307,8 @@ def report_top_vehicles():
         return jsonify({"vehicles": vehicles}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -12270,8 +12362,8 @@ def submit_support():
         return jsonify({"message": "Support ticket submitted successfully."}), 201
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -12298,8 +12390,8 @@ def get_all_support_tickets():
         return jsonify(result), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -12344,8 +12436,8 @@ def resolve_support_ticket(ticket_id):
         return jsonify({"message": "Ticket resolved successfully."}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -12390,8 +12482,8 @@ def manage_instructions():
             return jsonify([dict(i) for i in instructions]), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -13377,8 +13469,8 @@ def get_pending_verifications():
         return jsonify(result), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -13448,8 +13540,8 @@ def verify_user():
         return jsonify({"message": f"User status updated to {status}"}), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -13853,7 +13945,7 @@ def admin_login():
         import traceback as _tb
         _err = _tb.format_exc()
         print(f'ERROR in admin_login: {_err}')
-        return jsonify({'error': str(e), 'detail': _err[-800:]}), 500
+        return jsonify({'error': sanitize_db_error(e)}), 500
 
     finally:
 
@@ -15364,8 +15456,8 @@ def get_vehicle_details_v2(vehicle_id):
         return jsonify(v_dict), 200
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
@@ -16229,8 +16321,8 @@ def get_vehicle_location_for_customer(vehicle_id):
 
 
     except Exception as e:
-
-        return jsonify({"error": str(e)}), 500
+        print(f"ERROR in login: {e}")
+        return jsonify({"error": sanitize_db_error(e)}), 500
 
     finally:
 
